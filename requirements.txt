@@ -14,3 +14,4 @@ pydantic_settings
 # Database
 sqlalchemy 
 pymysql
+sqlglot
