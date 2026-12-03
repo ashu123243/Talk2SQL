@@ -24,6 +24,7 @@ from backend.sql.sql_parser import SQLParser
 from backend.sql.sql_security import SQLSecurityChecker
 from backend.sql.sql_validator import SQLValidator
 from backend.state.graph_state import GraphState
+from backend.vectorstore.schema_vector_store import SchemaVectorStore
 
 
 class Talk2SQLGraphOrchestrator:
@@ -36,6 +37,8 @@ class Talk2SQLGraphOrchestrator:
         database_schema: DatabaseSchema | None = None,
         relationship_analysis: RelationshipAnalysis | None = None,
         formatted_schema: str | None = None,
+        schema_vector_store: SchemaVectorStore | None = None,
+        schema_top_k: int = 5,
         default_dialect: str = "mysql",
         max_retries: int = 2,
         max_rows: int = 500,
@@ -66,6 +69,16 @@ class Talk2SQLGraphOrchestrator:
                 error_code="INVALID_MAX_RETRIES",
             )
 
+        if (
+            isinstance(schema_top_k, bool)
+            or not isinstance(schema_top_k, int)
+            or schema_top_k < 1
+        ):
+            raise SQLValidationException(
+                "schema_top_k must be a positive integer.",
+                error_code="INVALID_SCHEMA_TOP_K",
+            )
+
         clean_dialect = (
             default_dialect.strip().lower()
             if isinstance(default_dialect, str) and default_dialect.strip()
@@ -77,6 +90,8 @@ class Talk2SQLGraphOrchestrator:
         self.database_schema = database_schema
         self.relationship_analysis = relationship_analysis
         self.formatted_schema = formatted_schema
+        self.schema_vector_store = schema_vector_store
+        self.schema_top_k = schema_top_k
         self.default_dialect = clean_dialect
         self.max_retries = max_retries
 
@@ -114,20 +129,21 @@ class Talk2SQLGraphOrchestrator:
         self.visualization_agent = VisualizationAgent()
 
         self._logger.info(
-            "Talk2SQLGraphOrchestrator initialized (dialect='%s', max_retries=%d, has_engine=%s).",
+            "Talk2SQLGraphOrchestrator initialized (dialect='%s', max_retries=%d, has_engine=%s, has_vector_store=%s).",
             self.default_dialect,
             self.max_retries,
             self.executor is not None,
+            self.schema_vector_store is not None,
         )
 
     def _resolve_schema_text(self, state: GraphState) -> str:
-        """Obtain formatted schema text from instance config or GraphState."""
-
-        if self.formatted_schema and self.formatted_schema.strip():
-            return self.formatted_schema.strip()
+        """Obtain formatted schema text from retrieved snapshot, config, or DB schema."""
 
         snapshot = state.get("schema_snapshot")
-        if isinstance(snapshot, dict) and snapshot:
+        if isinstance(snapshot, dict):
+            snap_formatted = snapshot.get("formatted_schema")
+            if isinstance(snap_formatted, str) and snap_formatted.strip():
+                return snap_formatted.strip()
             tables = snapshot.get("tables")
             if isinstance(tables, dict):
                 lines: list[str] = []
@@ -144,7 +160,11 @@ class Talk2SQLGraphOrchestrator:
                     lines.append(f"TABLE {tbl_name}: {', '.join(col_names)}")
                 if lines:
                     return "\n".join(lines)
-            return str(snapshot)
+            if snapshot:
+                return str(snapshot)
+
+        if self.formatted_schema and self.formatted_schema.strip():
+            return self.formatted_schema.strip()
 
         if self.database_schema is not None:
             table_names = [
@@ -155,6 +175,52 @@ class Talk2SQLGraphOrchestrator:
                 return "Tables: " + ", ".join(table_names)
 
         return "Default relational database schema."
+
+    def retrieve_schema_node(self, state: GraphState) -> dict[str, Any]:
+        """Retrieve relevant schema chunks via SchemaVectorStore before planning."""
+
+        question = (state.get("user_question") or "").strip()
+        self._logger.info("Running retrieve_schema_node.")
+
+        if self.schema_vector_store is not None and question:
+            try:
+                retrieval = self.schema_vector_store.retrieve_relevant_schema(
+                    query=question,
+                    top_k=self.schema_top_k,
+                )
+                if retrieval.formatted_context.strip():
+                    existing_tables = list(state.get("relevant_tables") or [])
+                    merged_tables = list(existing_tables)
+                    for tbl in retrieval.relevant_tables:
+                        if tbl not in merged_tables:
+                            merged_tables.append(tbl)
+
+                    return {
+                        "relevant_tables": merged_tables,
+                        "schema_snapshot": {
+                            "formatted_schema": retrieval.formatted_context,
+                            "retrieved_tables": retrieval.relevant_tables,
+                            "document_count": len(retrieval.documents),
+                        },
+                        "status": "schema_retrieved",
+                        "next_step": "plan_query",
+                    }
+            except Exception as exc:
+                self._logger.warning(
+                    "SchemaVectorStore retrieval failed, using fallback schema: %s",
+                    type(exc).__name__,
+                )
+
+        fallback_schema = self._resolve_schema_text(state)
+        return {
+            "schema_snapshot": {
+                "formatted_schema": fallback_schema,
+                "retrieved_tables": list(state.get("relevant_tables") or []),
+                "document_count": 0,
+            },
+            "status": "schema_resolved",
+            "next_step": "plan_query",
+        }
 
     def plan_query_node(self, state: GraphState) -> dict[str, Any]:
         """Plan intent, relevant tables, metrics, dimensions, and filters."""
@@ -169,10 +235,17 @@ class Talk2SQLGraphOrchestrator:
             else dict(plan_result)
         )
 
+        merged_tables: list[str] = []
+        for tbl in list(state.get("relevant_tables") or []) + list(
+            plan_dict.get("relevant_tables") or []
+        ):
+            if tbl and tbl not in merged_tables:
+                merged_tables.append(tbl)
+
         return {
             "intent": str(plan_dict.get("intent") or "analytics"),
             "query_plan": plan_dict,
-            "relevant_tables": list(plan_dict.get("relevant_tables") or []),
+            "relevant_tables": merged_tables,
             "required_metrics": list(
                 plan_dict.get("metrics") or plan_dict.get("required_metrics") or []
             ),
@@ -471,6 +544,7 @@ class Talk2SQLGraphOrchestrator:
 
         builder = StateGraph(GraphState)
 
+        builder.add_node("retrieve_schema", self.retrieve_schema_node)
         builder.add_node("plan_query", self.plan_query_node)
         builder.add_node("generate_sql", self.generate_sql_node)
         builder.add_node("validate_sql", self.validate_sql_node)
@@ -479,7 +553,8 @@ class Talk2SQLGraphOrchestrator:
         builder.add_node("analyze_and_visualize", self.analyze_and_visualize_node)
         builder.add_node("finalize_error", self.finalize_error_node)
 
-        builder.set_entry_point("plan_query")
+        builder.set_entry_point("retrieve_schema")
+        builder.add_edge("retrieve_schema", "plan_query")
         builder.add_edge("plan_query", "generate_sql")
         builder.add_edge("generate_sql", "validate_sql")
 
@@ -538,6 +613,8 @@ def build_main_graph(
     database_schema: DatabaseSchema | None = None,
     relationship_analysis: RelationshipAnalysis | None = None,
     formatted_schema: str | None = None,
+    schema_vector_store: SchemaVectorStore | None = None,
+    schema_top_k: int = 5,
     default_dialect: str = "mysql",
     max_retries: int = 2,
     max_rows: int = 500,
@@ -550,6 +627,8 @@ def build_main_graph(
         database_schema=database_schema,
         relationship_analysis=relationship_analysis,
         formatted_schema=formatted_schema,
+        schema_vector_store=schema_vector_store,
+        schema_top_k=schema_top_k,
         default_dialect=default_dialect,
         max_retries=max_retries,
         max_rows=max_rows,
