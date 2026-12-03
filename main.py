@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 from uuid import uuid4
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -20,6 +20,7 @@ from backend.exceptions.custom_exceptions import (
 )
 from backend.graphs.main_graph import Talk2SQLGraphOrchestrator
 from backend.llm.provider_manager import ProviderManager
+from backend.vectorstore.schema_vector_store import SchemaVectorStore
 
 logger = get_logger("api.main")
 
@@ -77,12 +78,13 @@ class SchemaOverviewResponse(BaseModel):
 
 
 def _build_runtime_services() -> dict[str, Any]:
-    """Initialize settings, LLM provider manager, optional DB/metadata, and graph."""
+    """Initialize settings, LLM provider manager, optional DB/metadata, vector store, and graph."""
 
     default_dialect = str(getattr(settings, "sql_dialect", "mysql") or "mysql").lower()
     environment = "development" if getattr(settings, "debug", False) else "production"
     max_retries = int(getattr(settings, "max_sql_retries", 2) or 2)
     max_rows = int(getattr(settings, "max_query_rows", 500) or 500)
+    schema_top_k = int(getattr(settings, "schema_top_k", 5) or 5)
 
     provider_manager: ProviderManager | None = None
     try:
@@ -120,6 +122,28 @@ def _build_runtime_services() -> dict[str, Any]:
                 pass
             engine = None
 
+    schema_vector_store: SchemaVectorStore | None = None
+    if database_schema is not None:
+        try:
+            persist_dir = getattr(settings, "chroma_persist_dir", "data/chroma_schema")
+            collection_name = getattr(settings, "chroma_collection_name", "talk2sql_schema")
+            schema_vector_store = SchemaVectorStore(
+                persist_directory=persist_dir,
+                collection_name=collection_name,
+            )
+            schema_vector_store.index_schema(
+                database_schema=database_schema,
+                relationship_analysis=relationship_analysis,
+                reset_existing=True,
+            )
+            logger.info("SchemaVectorStore indexed at startup.")
+        except Exception as exc:
+            logger.warning(
+                "SchemaVectorStore unavailable at startup (%s); continuing without vector store.",
+                type(exc).__name__,
+            )
+            schema_vector_store = None
+
     orchestrator: Talk2SQLGraphOrchestrator | None = None
     if provider_manager is not None:
         orchestrator = Talk2SQLGraphOrchestrator(
@@ -128,6 +152,8 @@ def _build_runtime_services() -> dict[str, Any]:
             database_schema=database_schema,
             relationship_analysis=relationship_analysis,
             formatted_schema=formatted_schema,
+            schema_vector_store=schema_vector_store,
+            schema_top_k=schema_top_k,
             default_dialect=default_dialect,
             max_retries=max_retries,
             max_rows=max_rows,
@@ -141,6 +167,7 @@ def _build_runtime_services() -> dict[str, Any]:
         "metadata_manager": metadata_manager,
         "database_schema": database_schema,
         "formatted_schema": formatted_schema,
+        "schema_vector_store": schema_vector_store,
         "orchestrator": orchestrator,
     }
 
@@ -238,12 +265,19 @@ def create_app() -> FastAPI:
         )
 
     @app.get("/api/schema", response_model=SchemaOverviewResponse)
-    async def get_schema(request: Request) -> SchemaOverviewResponse:
-        """Return loaded database table names and schema summary."""
+    async def get_schema(
+        request: Request,
+        query: str | None = Query(default=None),
+        top_k: int = Query(default=5, ge=1, le=20),
+    ) -> SchemaOverviewResponse:
+        """Return loaded database table names, schema summary, or semantic search context."""
 
         engine = getattr(request.app.state, "engine", None)
         db_schema = getattr(request.app.state, "database_schema", None)
         formatted = getattr(request.app.state, "formatted_schema", None)
+        vector_store: SchemaVectorStore | None = getattr(
+            request.app.state, "schema_vector_store", None
+        )
 
         table_names: list[str] = []
         if db_schema is not None:
@@ -254,6 +288,19 @@ def create_app() -> FastAPI:
                 table_names = [
                     getattr(t, "table_name", str(t)) for t in raw_tables
                 ]
+
+        if query and query.strip() and vector_store is not None:
+            retrieval = vector_store.retrieve_relevant_schema(
+                query=query.strip(),
+                top_k=top_k,
+            )
+            matched_tables = retrieval.relevant_tables or table_names
+            return SchemaOverviewResponse(
+                database_ready=engine is not None,
+                table_count=len(matched_tables),
+                tables=matched_tables,
+                formatted_schema=retrieval.formatted_context,
+            )
 
         return SchemaOverviewResponse(
             database_ready=engine is not None,
