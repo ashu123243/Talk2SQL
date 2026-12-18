@@ -15,3 +15,12 @@ pydantic_settings
 sqlalchemy 
 pymysql
 sqlglot
+
+numpy
+pandas
+matplotlib
+seaborn
+
+fastapi
+uvicorn
+chromadb

@@ -1,7 +1,7 @@
 """Gemini LLM provider implementation for Talk2SQL."""
 
-from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_google_genai import ChatGoogleGenerativeAI
 
 from backend.config import Settings, settings
 from backend.core.logging_config import get_logger
@@ -42,8 +42,7 @@ class GeminiProvider(LLMProvider):
                 available_keys.append(key_number)
 
         return tuple(available_keys)
-    
-    
+
     def get_chat_model_for_key(
         self,
         key_number: int,
@@ -82,12 +81,17 @@ class GeminiProvider(LLMProvider):
                 error_code="GEMINI_MODEL_NOT_CONFIGURED",
             )
 
+        request_timeout = float(
+            getattr(self._config, "gemini_timeout_seconds", 30.0) or 30.0
+        )
+
         try:
             chat_model = ChatGoogleGenerativeAI(
                 model=model_name,
                 api_key=api_key,
                 temperature=0,
                 max_retries=0,
+                timeout=request_timeout,
             )
 
         except Exception as exc:
@@ -105,8 +109,10 @@ class GeminiProvider(LLMProvider):
             ) from exc
 
         self._logger.info(
-            "Gemini chat model object created for key slot %s",
+            "Gemini chat model object created for key slot %s (model=%s, timeout=%ss)",
             key_number,
+            model_name,
+            request_timeout,
         )
 
         return chat_model
@@ -129,5 +135,3 @@ class GeminiProvider(LLMProvider):
         first_key = available_keys[0]
 
         return self.get_chat_model_for_key(first_key)
-
-    

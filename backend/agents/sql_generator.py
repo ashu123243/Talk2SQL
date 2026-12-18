@@ -4,6 +4,7 @@ import json
 import re
 from typing import Any
 
+from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.core.logging_config import get_logger
@@ -394,16 +395,20 @@ class SQLGenerator:
                 tables_hint = [str(t) for t in candidate_tables if t is not None]
 
         try:
-            call_kwargs: dict[str, Any] = {
-                "prompt": prompt,
-                "system_prompt": effective_system_prompt,
-            }
+            messages = [
+                SystemMessage(content=effective_system_prompt),
+                HumanMessage(content=prompt),
+            ]
+            invoke_kwargs: dict[str, Any] = {}
             if temperature is not None:
-                call_kwargs["temperature"] = temperature
+                invoke_kwargs["temperature"] = temperature
             if max_tokens is not None:
-                call_kwargs["max_tokens"] = max_tokens
+                invoke_kwargs["max_tokens"] = max_tokens
 
-            response = self.provider_manager.generate(**call_kwargs)
+            response = self.provider_manager.invoke(
+                messages,
+                **invoke_kwargs,
+            )
         except SQLValidationException:
             raise
         except Talk2SQLException:

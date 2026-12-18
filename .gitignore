@@ -17,3 +17,12 @@ __pycache__/
 logs/
 *.log
 *.log.*
+
+# Talk2SQL local data & vector stores
+data/query_history/
+data/chroma_query_history/
+data/chroma_schema/
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/

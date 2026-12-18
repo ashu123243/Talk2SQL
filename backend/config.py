@@ -2,9 +2,8 @@
 
 from pathlib import Path
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field
 
 
 # Project root directory
@@ -33,8 +32,8 @@ class Settings(BaseSettings):
     ollama_model: str = "qwen2.5-coder:7b"
 
     # DATABASE CONFIGURATION
-    database_url: SecretStr | None=None
-    
+    database_url: SecretStr | None = None
+
     database_echo: bool = False
 
     database_pool_size: int = Field(
@@ -57,7 +56,9 @@ class Settings(BaseSettings):
         gt=0,
     )
 
-    
+    # Runtime dataset allowlist (optional JSON string from .env)
+    talk2sql_datasets_json: str | None = None
+
     model_config = SettingsConfigDict(
         env_file=ENV_FILE,
         env_file_encoding="utf-8",

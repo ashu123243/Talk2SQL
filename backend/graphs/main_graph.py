@@ -24,7 +24,28 @@ from backend.sql.sql_parser import SQLParser
 from backend.sql.sql_security import SQLSecurityChecker
 from backend.sql.sql_validator import SQLValidator
 from backend.state.graph_state import GraphState
+from backend.vectorstore.query_history_store import QueryHistoryVectorStore
 from backend.vectorstore.schema_vector_store import SchemaVectorStore
+
+
+def _format_similar_queries_block(similar_items: list[dict[str, Any]]) -> str:
+    """Format similar past queries into a compact reference block."""
+
+    if not similar_items:
+        return ""
+
+    lines: list[str] = [
+        "SIMILAR PAST QUERIES IN THIS DATASET (reference only; adapt to current request):"
+    ]
+    for idx, item in enumerate(similar_items, start=1):
+        q = str(item.get("question") or "").strip()
+        sql = str(item.get("sql") or "").strip()
+        if not q and not sql:
+            continue
+        lines.append(f"{idx}. Question: {q}")
+        if sql:
+            lines.append(f"   SQL: {sql}")
+    return "\n".join(lines) if len(lines) > 1 else ""
 
 
 class Talk2SQLGraphOrchestrator:
@@ -42,6 +63,9 @@ class Talk2SQLGraphOrchestrator:
         default_dialect: str = "mysql",
         max_retries: int = 2,
         max_rows: int = 500,
+        query_history_store: QueryHistoryVectorStore | None = None,
+        active_dataset: str | None = None,
+        similar_query_top_k: int = 3,
     ) -> None:
         """Initialize workflow agents, SQL pipeline components, and graph settings."""
 
@@ -94,6 +118,9 @@ class Talk2SQLGraphOrchestrator:
         self.schema_top_k = schema_top_k
         self.default_dialect = clean_dialect
         self.max_retries = max_retries
+        self.query_history_store = query_history_store
+        self.active_dataset = active_dataset
+        self.similar_query_top_k = max(1, int(similar_query_top_k or 3))
 
         self.parser = SQLParser(default_dialect=clean_dialect)
         self.security_checker = SQLSecurityChecker(default_dialect=clean_dialect)
@@ -129,58 +156,90 @@ class Talk2SQLGraphOrchestrator:
         self.visualization_agent = VisualizationAgent()
 
         self._logger.info(
-            "Talk2SQLGraphOrchestrator initialized (dialect='%s', max_retries=%d, has_engine=%s, has_vector_store=%s).",
+            "Talk2SQLGraphOrchestrator initialized (dialect='%s', max_retries=%d, has_engine=%s, has_vector_store=%s, has_history_store=%s).",
             self.default_dialect,
             self.max_retries,
             self.executor is not None,
             self.schema_vector_store is not None,
+            self.query_history_store is not None,
         )
+
+    def _retrieve_similar_queries(self, question: str) -> list[dict[str, Any]]:
+        """Retrieve semantically similar past queries for the active dataset."""
+
+        target_ds = (self.active_dataset or "").strip()
+        if (
+            self.query_history_store is None
+            or not target_ds
+            or not (question or "").strip()
+        ):
+            return []
+        try:
+            return self.query_history_store.search_similar_queries(
+                dataset=target_ds,
+                query=question.strip(),
+                top_k=self.similar_query_top_k,
+            )
+        except Exception as exc:
+            self._logger.warning(
+                "Query history vector lookup skipped for dataset '%s': %s",
+                target_ds,
+                type(exc).__name__,
+            )
+            return []
 
     def _resolve_schema_text(self, state: GraphState) -> str:
         """Obtain formatted schema text from retrieved snapshot, config, or DB schema."""
 
+        base_text = "Default relational database schema."
         snapshot = state.get("schema_snapshot")
         if isinstance(snapshot, dict):
             snap_formatted = snapshot.get("formatted_schema")
             if isinstance(snap_formatted, str) and snap_formatted.strip():
-                return snap_formatted.strip()
-            tables = snapshot.get("tables")
-            if isinstance(tables, dict):
-                lines: list[str] = []
-                for tbl_name, tbl_info in tables.items():
-                    cols = (
-                        tbl_info.get("columns", [])
-                        if isinstance(tbl_info, dict)
-                        else []
-                    )
-                    col_names = [
-                        c.get("name", str(c)) if isinstance(c, dict) else str(c)
-                        for c in cols
-                    ]
-                    lines.append(f"TABLE {tbl_name}: {', '.join(col_names)}")
-                if lines:
-                    return "\n".join(lines)
-            if snapshot:
-                return str(snapshot)
-
-        if self.formatted_schema and self.formatted_schema.strip():
-            return self.formatted_schema.strip()
-
-        if self.database_schema is not None:
+                base_text = snap_formatted.strip()
+            else:
+                tables = snapshot.get("tables")
+                if isinstance(tables, dict):
+                    lines: list[str] = []
+                    for tbl_name, tbl_info in tables.items():
+                        cols = (
+                            tbl_info.get("columns", [])
+                            if isinstance(tbl_info, dict)
+                            else []
+                        )
+                        col_names = [
+                            c.get("name", str(c)) if isinstance(c, dict) else str(c)
+                            for c in cols
+                        ]
+                        lines.append(f"TABLE {tbl_name}: {', '.join(col_names)}")
+                    if lines:
+                        base_text = "\n".join(lines)
+                elif snapshot:
+                    base_text = str(snapshot)
+        elif self.formatted_schema and self.formatted_schema.strip():
+            base_text = self.formatted_schema.strip()
+        elif self.database_schema is not None:
             table_names = [
                 getattr(t, "table_name", str(t))
                 for t in getattr(self.database_schema, "tables", [])
             ]
             if table_names:
-                return "Tables: " + ", ".join(table_names)
+                base_text = "Tables: " + ", ".join(table_names)
 
-        return "Default relational database schema."
+        similar_items = state.get("similar_queries")
+        if isinstance(similar_items, list) and similar_items:
+            history_block = _format_similar_queries_block(similar_items)
+            if history_block:
+                return f"{base_text}\n\n{history_block}"
+
+        return base_text
 
     def retrieve_schema_node(self, state: GraphState) -> dict[str, Any]:
-        """Retrieve relevant schema chunks via SchemaVectorStore before planning."""
+        """Retrieve relevant schema chunks and similar past queries before planning."""
 
         question = (state.get("user_question") or "").strip()
         self._logger.info("Running retrieve_schema_node.")
+        similar_queries = self._retrieve_similar_queries(question)
 
         if self.schema_vector_store is not None and question:
             try:
@@ -197,6 +256,7 @@ class Talk2SQLGraphOrchestrator:
 
                     return {
                         "relevant_tables": merged_tables,
+                        "similar_queries": similar_queries,
                         "schema_snapshot": {
                             "formatted_schema": retrieval.formatted_context,
                             "retrieved_tables": retrieval.relevant_tables,
@@ -211,8 +271,11 @@ class Talk2SQLGraphOrchestrator:
                     type(exc).__name__,
                 )
 
-        fallback_schema = self._resolve_schema_text(state)
+        fallback_schema = self._resolve_schema_text(
+            {**state, "similar_queries": similar_queries}
+        )
         return {
+            "similar_queries": similar_queries,
             "schema_snapshot": {
                 "formatted_schema": fallback_schema,
                 "retrieved_tables": list(state.get("relevant_tables") or []),
@@ -618,6 +681,9 @@ def build_main_graph(
     default_dialect: str = "mysql",
     max_retries: int = 2,
     max_rows: int = 500,
+    query_history_store: QueryHistoryVectorStore | None = None,
+    active_dataset: str | None = None,
+    similar_query_top_k: int = 3,
 ):
     """Convenience factory returning a compiled LangGraph workflow."""
 
@@ -632,5 +698,8 @@ def build_main_graph(
         default_dialect=default_dialect,
         max_retries=max_retries,
         max_rows=max_rows,
+        query_history_store=query_history_store,
+        active_dataset=active_dataset,
+        similar_query_top_k=similar_query_top_k,
     )
     return orchestrator.build_graph()

@@ -3,6 +3,8 @@
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+import sqlglot
+from sqlglot import exp
 
 from backend.core.logging_config import get_logger
 from backend.database.relationship_analyzer import RelationshipAnalysis
@@ -110,6 +112,30 @@ class SQLValidator:
         return tables_by_lower, view_names_lower, columns_by_table_lower
 
     @staticmethod
+    def _extract_defined_aliases_lower(parsed: ParsedSQLResult) -> set[str]:
+        """Collect lowercased output/expression aliases defined in the query."""
+
+        aliases_lower: set[str] = set()
+
+        for col in parsed.columns:
+            if col.alias and col.alias.strip():
+                aliases_lower.add(col.alias.strip().lower())
+
+        try:
+            expression = sqlglot.parse_one(
+                parsed.normalized_sql,
+                read=parsed.dialect,
+            )
+            for alias_node in expression.find_all(exp.Alias):
+                alias_name = (alias_node.alias or "").strip()
+                if alias_name:
+                    aliases_lower.add(alias_name.lower())
+        except Exception:
+            pass
+
+        return aliases_lower
+
+    @staticmethod
     def _resolve_table_aliases(
         parsed: ParsedSQLResult,
         tables_by_lower: dict[str, TableSchema],
@@ -167,6 +193,7 @@ class SQLValidator:
         alias_to_target_lower: dict[str, str],
         columns_by_table_lower: dict[str, set[str]],
         cte_names_lower: set[str],
+        defined_aliases_lower: set[str] | None = None,
     ) -> tuple[list[str], list[ValidationIssueSchema], list[str]]:
         """Validate column qualifiers and names against tables in query scope."""
 
@@ -174,6 +201,7 @@ class SQLValidator:
         seen_cols: set[str] = set()
         errors: list[ValidationIssueSchema] = []
         warnings: list[str] = []
+        aliases_lower = defined_aliases_lower or set()
 
         scope_targets: list[str] = []
         seen_scope: set[str] = set()
@@ -234,6 +262,8 @@ class SQLValidator:
                 ]
 
                 if len(matching_targets) == 0:
+                    if col_lower in aliases_lower:
+                        continue
                     errors.append(
                         ValidationIssueSchema(
                             code="UNKNOWN_COLUMN",
@@ -259,57 +289,46 @@ class SQLValidator:
         alias_to_target_lower: dict[str, str],
         cte_names_lower: set[str],
     ) -> list[ValidationIssueSchema]:
-        """Verify that joined tables have known relationships when analysis is provided."""
+        """Validate join targets and foreign-key/inferred join relationships."""
 
         errors: list[ValidationIssueSchema] = []
-
-        if not parsed.has_joins or relationship_analysis is None:
+        if not parsed.has_joins:
             return errors
 
-        joined_targets: list[str] = []
-        seen_targets: set[str] = set()
+        allowed_pairs: set[tuple[str, str]] = set()
+        if relationship_analysis is not None:
+            for rel in relationship_analysis.explicit_relationships:
+                src = rel.source_table.lower()
+                tgt = rel.target_table.lower()
+                allowed_pairs.add((src, tgt))
+                allowed_pairs.add((tgt, src))
+
+            if self.allow_inferred_joins:
+                for rel in relationship_analysis.inferred_relationships:
+                    src = rel.source_table.lower()
+                    tgt = rel.target_table.lower()
+                    allowed_pairs.add((src, tgt))
+                    allowed_pairs.add((tgt, src))
+
+        scoped_tables: list[str] = []
         for tbl in parsed.tables:
             t_lower = tbl.table_name.lower()
             if tbl.is_cte or t_lower in cte_names_lower:
                 continue
             resolved = alias_to_target_lower.get(t_lower, t_lower)
-            if resolved not in seen_targets:
-                seen_targets.add(resolved)
-                joined_targets.append(resolved)
+            if resolved not in scoped_tables:
+                scoped_tables.append(resolved)
 
-        if len(joined_targets) < 2:
-            return errors
-
-        connected_pairs: set[frozenset[str]] = set()
-        for rel in relationship_analysis.explicit_relationships:
-            connected_pairs.add(
-                frozenset({rel.source_table.lower(), rel.target_table.lower()})
-            )
-
-        if self.allow_inferred_joins:
-            for rel in relationship_analysis.inferred_relationships:
-                connected_pairs.add(
-                    frozenset({rel.source_table.lower(), rel.target_table.lower()})
-                )
-
-        anchor = joined_targets[0]
-        for other in joined_targets[1:]:
-            pair = frozenset({anchor, other})
-            if pair not in connected_pairs:
-                # Check if connected transitively via any other table in the join set
-                has_bridge = any(
-                    frozenset({anchor, mid}) in connected_pairs
-                    and frozenset({mid, other}) in connected_pairs
-                    for mid in joined_targets
-                    if mid not in {anchor, other}
-                )
-                if not has_bridge:
+        if len(scoped_tables) >= 2 and allowed_pairs:
+            base_table = scoped_tables[0]
+            for joined_table in scoped_tables[1:]:
+                if (base_table, joined_table) not in allowed_pairs:
                     errors.append(
                         ValidationIssueSchema(
-                            code="UNRELATED_JOIN_TABLES",
+                            code="UNSUPPORTED_JOIN",
                             message=(
-                                f"Tables '{anchor}' and '{other}' do not have a "
-                                "known relationship in the schema graph."
+                                f"No known relationship between '{base_table}' "
+                                f"and '{joined_table}'."
                             ),
                             severity="error",
                         )
@@ -371,11 +390,14 @@ class SQLValidator:
         )
         errors.extend(table_errors)
 
+        defined_aliases_lower = self._extract_defined_aliases_lower(parsed)
+
         referenced_columns, col_errors, col_warnings = self._validate_columns(
             parsed,
             alias_to_target_lower,
             columns_by_table_lower,
             cte_names_lower,
+            defined_aliases_lower=defined_aliases_lower,
         )
         errors.extend(col_errors)
         warnings.extend(col_warnings)
@@ -423,13 +445,19 @@ class SQLValidator:
             relationship_analysis=relationship_analysis,
             dialect=dialect,
         )
-
         if not report.is_valid:
-            codes = ", ".join(err.code for err in report.errors)
-            messages = "; ".join(err.message for err in report.errors)
-            raise SQLValidationException(
-                f"SQL validation failed [{codes}]: {messages}",
-                error_code="SQL_SCHEMA_VALIDATION_FAILED",
+            first_error = (
+                report.errors[0].message
+                if report.errors
+                else "SQL statement failed schema validation."
             )
-
+            first_code = (
+                report.errors[0].code
+                if report.errors
+                else "SQL_VALIDATION_FAILED"
+            )
+            raise SQLValidationException(
+                first_error,
+                error_code=first_code,
+            )
         return report
