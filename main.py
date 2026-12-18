@@ -1,5 +1,6 @@
 """FastAPI entry point for Talk2SQL natural-language-to-SQL analytics."""
 
+import asyncio
 from contextlib import asynccontextmanager
 import json
 import os
@@ -70,6 +71,7 @@ class HealthResponse(BaseModel):
     status: str
     environment: str
     default_dialect: str
+    startup_ready: bool = False
     llm_ready: bool
     database_ready: bool
 
@@ -165,6 +167,18 @@ class DeleteHistoryResponse(BaseModel):
     all_deleted: bool = False
 
 
+def _get_allowed_origins() -> list[str]:
+    """Build CORS allowlist from CORS_ALLOW_ORIGINS env var plus local Vite dev."""
+
+    origins = ["http://localhost:5173"]
+    raw_origins = os.getenv("CORS_ALLOW_ORIGINS", "")
+    for item in raw_origins.split(","):
+        cleaned = item.strip().rstrip("/")
+        if cleaned and cleaned not in origins:
+            origins.append(cleaned)
+    return origins
+
+
 def _swap_database_in_url(raw_url: str, target_db: str) -> str:
     """Return a SQLAlchemy URL pointing to target_db while preserving connection settings."""
 
@@ -173,13 +187,7 @@ def _swap_database_in_url(raw_url: str, target_db: str) -> str:
 
 
 def _discover_dataset_registry() -> dict[str, dict[str, str]]:
-    """Build an allowlisted mapping of dataset keys to connection URLs and labels.
-
-    Configure additional datasets via TALK2SQL_DATASETS_JSON (or DATASETS_JSON) as:
-      {"sales_demo": "sales_demo_db", "analytics_copy": "mysql+pymysql://..."}
-    or as objects:
-      {"sales_demo": {"label": "Sales Demo", "database": "sales_demo_db"}}
-    """
+    """Build an allowlisted mapping of dataset keys to connection URLs and labels."""
 
     registry: dict[str, dict[str, str]] = {}
 
@@ -290,11 +298,7 @@ def _build_db_and_orchestrator(
     max_rows = int(getattr(settings, "max_query_rows", 500) or 500)
     schema_top_k = int(getattr(settings, "schema_top_k", 5) or 5)
 
-    db_settings = (
-        _build_dataset_settings(dataset_url)
-        if dataset_url
-        else settings
-    )
+    db_settings = _build_dataset_settings(dataset_url) if dataset_url else settings
 
     engine: DatabaseEngine | None = None
     inspector: DatabaseInspector | None = None
@@ -408,9 +412,7 @@ def _apply_dataset_switch(app: FastAPI, dataset_name: str) -> dict[str, Any]:
         except Exception as exc:
             logger.warning("Error disposing previous DB engine: %s", type(exc).__name__)
 
-    provider_manager: ProviderManager | None = getattr(
-        app.state, "provider_manager", None
-    )
+    provider_manager: ProviderManager | None = getattr(app.state, "provider_manager", None)
     query_history_store: QueryHistoryVectorStore | None = getattr(
         app.state, "query_history_store", None
     )
@@ -496,17 +498,44 @@ def _extract_table_names(app: FastAPI) -> list[str]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Manage FastAPI startup and shutdown resources."""
+    """Manage FastAPI startup and shutdown resources without blocking port bind."""
 
     configure_logging()
     logger.info("Starting Talk2SQL FastAPI application.")
-    services = _build_runtime_services()
-    for key, value in services.items():
-        setattr(app.state, key, value)
+
+    dataset_registry = _discover_dataset_registry()
+    app.state.environment = "development" if getattr(settings, "debug", False) else "production"
+    app.state.default_dialect = str(getattr(settings, "sql_dialect", "mysql") or "mysql").lower()
+    app.state.startup_ready = False
+    app.state.provider_manager = None
+    app.state.query_history_store = None
+    app.state.dataset_registry = dataset_registry
+    app.state.active_dataset = next(iter(dataset_registry.keys()), None)
+    app.state.engine = None
+    app.state.inspector = None
+    app.state.metadata_manager = None
+    app.state.database_schema = None
+    app.state.formatted_schema = None
+    app.state.schema_vector_store = None
+    app.state.orchestrator = None
+
+    async def _warmup() -> None:
+        try:
+            services = await asyncio.to_thread(_build_runtime_services)
+            with _DATASET_LOCK:
+                for key, value in services.items():
+                    setattr(app.state, key, value)
+                app.state.startup_ready = True
+            logger.info("Talk2SQL background services initialized.")
+        except Exception as exc:
+            logger.warning("Background startup failed: %s", type(exc).__name__)
+
+    warmup_task = asyncio.create_task(_warmup())
 
     try:
         yield
     finally:
+        warmup_task.cancel()
         logger.info("Shutting down Talk2SQL FastAPI application.")
         engine = getattr(app.state, "engine", None)
         if engine is not None:
@@ -527,7 +556,7 @@ def create_app() -> FastAPI:
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://localhost:5173"],
+        allow_origins=_get_allowed_origins(),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -582,6 +611,7 @@ def create_app() -> FastAPI:
             status="ok",
             environment=getattr(request.app.state, "environment", "development"),
             default_dialect=getattr(request.app.state, "default_dialect", "mysql"),
+            startup_ready=bool(getattr(request.app.state, "startup_ready", False)),
             llm_ready=provider_manager is not None,
             database_ready=engine is not None,
         )
@@ -759,7 +789,7 @@ def create_app() -> FastAPI:
                 content={
                     "request_id": request_id,
                     "error_code": "LLM_PROVIDER_UNAVAILABLE",
-                    "message": "No LLM provider is configured to run Talk2SQL queries.",
+                    "message": "No LLM provider is configured or startup is still warming up.",
                 },
             )  # type: ignore[return-value]
 
