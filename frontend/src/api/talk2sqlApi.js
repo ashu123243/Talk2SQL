@@ -88,10 +88,13 @@ async function parseJsonResponse(response) {
 export async function fetchHealth({
   baseUrl = getApiBaseUrl(),
   fetchImpl = fetch,
+  signal,
 } = {}) {
   const response = await fetchImpl(`${baseUrl}/health`, {
     method: "GET",
+    cache: "no-store",
     headers: { Accept: "application/json" },
+    signal,
   });
   return parseJsonResponse(response);
 }
@@ -99,17 +102,20 @@ export async function fetchHealth({
 export async function fetchDatasets({
   baseUrl = getApiBaseUrl(),
   fetchImpl = fetch,
+  signal,
 } = {}) {
   const response = await fetchImpl(`${baseUrl}/api/datasets`, {
     method: "GET",
+    cache: "no-store",
     headers: { Accept: "application/json" },
+    signal,
   });
   return parseJsonResponse(response);
 }
 
 export async function switchDataset(
   dataset,
-  { baseUrl = getApiBaseUrl(), fetchImpl = fetch } = {}
+  { baseUrl = getApiBaseUrl(), fetchImpl = fetch, signal } = {}
 ) {
   if (typeof dataset !== "string" || !dataset.trim()) {
     throw new Error("Dataset name must be a non-empty string.");
@@ -122,6 +128,7 @@ export async function switchDataset(
       Accept: "application/json",
     },
     body: JSON.stringify({ dataset: dataset.trim() }),
+    signal,
   });
   return parseJsonResponse(response);
 }
@@ -132,11 +139,14 @@ export async function fetchSchema({
   dataset = "",
   baseUrl = getApiBaseUrl(),
   fetchImpl = fetch,
+  signal,
 } = {}) {
   const url = buildSchemaUrl({ query, topK, dataset }, baseUrl);
   const response = await fetchImpl(url, {
     method: "GET",
+    cache: "no-store",
     headers: { Accept: "application/json" },
+    signal,
   });
   return parseJsonResponse(response);
 }
@@ -145,6 +155,7 @@ export async function fetchQueryHistory({
   dataset = "",
   baseUrl = getApiBaseUrl(),
   fetchImpl = fetch,
+  signal,
 } = {}) {
   const params = new URLSearchParams();
   if (typeof dataset === "string" && dataset.trim()) {
@@ -154,7 +165,9 @@ export async function fetchQueryHistory({
   const url = `${baseUrl}/api/history${qs ? `?${qs}` : ""}`;
   const response = await fetchImpl(url, {
     method: "GET",
+    cache: "no-store",
     headers: { Accept: "application/json" },
+    signal,
   });
   return parseJsonResponse(response);
 }
@@ -164,6 +177,7 @@ export async function deleteQueryHistory({
   all = false,
   baseUrl = getApiBaseUrl(),
   fetchImpl = fetch,
+  signal,
 } = {}) {
   const params = new URLSearchParams();
   if (all) {
@@ -176,6 +190,7 @@ export async function deleteQueryHistory({
   const response = await fetchImpl(url, {
     method: "DELETE",
     headers: { Accept: "application/json" },
+    signal,
   });
   return parseJsonResponse(response);
 }
@@ -188,6 +203,7 @@ export async function runAnalyticsQuery({
   dataset = null,
   baseUrl = getApiBaseUrl(),
   fetchImpl = fetch,
+  signal,
 } = {}) {
   const payload = buildQueryPayload({
     question,
@@ -204,6 +220,7 @@ export async function runAnalyticsQuery({
       Accept: "application/json",
     },
     body: JSON.stringify(payload),
+    signal,
   });
 
   return parseJsonResponse(response);

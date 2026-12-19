@@ -100,6 +100,14 @@ function historyItemToResult(item) {
   };
 }
 
+function isHealthReady(healthData) {
+  return Boolean(
+    healthData &&
+      healthData.startup_ready !== false &&
+      healthData.llm_ready
+  );
+}
+
 export function App() {
   const [health, setHealth] = useState(null);
   const [schema, setSchema] = useState(EMPTY_SCHEMA);
@@ -182,7 +190,7 @@ export function App() {
         const healthData = await fetchHealth();
         setHealth(healthData);
       } catch {
-        setHealth(null);
+        // Keep previous health state on transient refresh errors.
       }
 
       const schemaData = await fetchSchema({
@@ -245,6 +253,32 @@ export function App() {
       active = false;
     };
   }, [loadHistoryForDataset]);
+
+  useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+    let timer = null;
+
+    const pollHealth = async () => {
+      try {
+        const data = await fetchHealth({ signal: controller.signal });
+        if (!active) return;
+        setHealth(data);
+        timer = window.setTimeout(pollHealth, isHealthReady(data) ? 30000 : 4000);
+      } catch (err) {
+        if (!active || err?.name === "AbortError") return;
+        timer = window.setTimeout(pollHealth, 6000);
+      }
+    };
+
+    timer = window.setTimeout(pollHealth, 4000);
+
+    return () => {
+      active = false;
+      controller.abort();
+      if (timer) window.clearTimeout(timer);
+    };
+  }, []);
 
   async function handleDatasetChange(nextDataset) {
     if (!nextDataset || nextDataset === activeDataset || isSwitchingDataset) {
