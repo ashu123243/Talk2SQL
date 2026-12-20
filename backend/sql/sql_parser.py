@@ -23,6 +23,17 @@ _TRAILING_JSON_TAIL_RE = re.compile(
     r'",\s*\\?n?\s*"(?:explanation|tables_used|assumptions|confidence)\b[\s\S]*$',
     re.IGNORECASE,
 )
+_ESCAPED_SINGLE_QUOTE_RE = re.compile(r"\\+(?=')")
+_ESCAPED_DOUBLE_QUOTE_RE = re.compile(r'\\+(?=")')
+
+
+def _normalize_sql_escapes(sql: str) -> str:
+    """Fix over-escaped quotes emitted inside JSON-wrapped LLM SQL strings."""
+
+    cleaned = sql
+    cleaned = _ESCAPED_SINGLE_QUOTE_RE.sub("", cleaned)
+    cleaned = _ESCAPED_DOUBLE_QUOTE_RE.sub("", cleaned)
+    return cleaned
 
 
 def _decode_json_string_fragment(raw_fragment: str) -> str:
@@ -86,7 +97,14 @@ def extract_sql_candidate(raw_sql: str) -> str:
             candidate = _TRAILING_JSON_TAIL_RE.sub("", candidate).strip()
 
     # 4. Trim leading prose/comments and trailing JSON tails or semicolons.
-    candidate = _TRAILING_JSON_TAIL_RE.sub("", candidate).strip().rstrip(";").strip().strip('"').strip()
+    candidate = (
+        _TRAILING_JSON_TAIL_RE.sub("", candidate)
+        .strip()
+        .rstrip(";")
+        .strip()
+        .strip('"')
+        .strip()
+    )
     head_without_comments = _LEADING_COMMENT_RE.sub("", candidate).lstrip()
     if not _SELECT_START_RE.match(head_without_comments):
         sql_match = re.search(
@@ -104,6 +122,7 @@ def extract_sql_candidate(raw_sql: str) -> str:
                 .strip()
             )
 
+    candidate = _normalize_sql_escapes(candidate)
     return candidate
 
 
