@@ -139,16 +139,18 @@ class ProviderManager:
             authentication_indicators = (
                 "invalid api key",
                 "api key not valid",
+                "api_key_invalid",
                 "unauthorized",
                 "unauthenticated",
                 "authentication failed",
                 "permission denied",
                 "forbidden",
+                "leaked",
+                "expired",
             )
 
             if (
-                status_code == 401
-                or status_code == 403
+                status_code in (401, 403)
                 or any(
                     indicator in error_message
                     for indicator in authentication_indicators
@@ -173,10 +175,12 @@ class ProviderManager:
                 "service unavailable",
                 "server error",
                 "temporarily unavailable",
+                "not found",
+                "model_not_found",
             )
 
             if (
-                status_code in (408, 500, 502, 503, 504)
+                status_code in (404, 408, 500, 502, 503, 504)
                 or isinstance(
                     current,
                     (TimeoutError, ConnectionError, OSError),
@@ -188,6 +192,7 @@ class ProviderManager:
                 or exception_name in (
                     "serviceunavailable",
                     "deadlineexceeded",
+                    "notfound",
                 )
             ):
                 return ModelUnavailableException(
@@ -232,7 +237,7 @@ class ProviderManager:
         classified_exception: Exception,
         original_exception: Exception,
     ) -> None:
-        """Stop fallback for errors that are not safely recoverable."""
+        """Stop fallback only for configuration or malformed-request errors."""
 
         if isinstance(classified_exception, ConfigurationException):
             if classified_exception is original_exception:
@@ -240,17 +245,11 @@ class ProviderManager:
 
             raise classified_exception from original_exception
 
-        if isinstance(
-            classified_exception,
-            (
-                ModelRateLimitException,
-                ModelAuthenticationException,
-                ModelUnavailableException,
-            ),
+        if (
+            isinstance(classified_exception, ModelProviderException)
+            and getattr(classified_exception, "error_code", None)
+            == "MODEL_INVALID_REQUEST"
         ):
-            return
-
-        if isinstance(classified_exception, ModelProviderException):
             raise classified_exception from original_exception
 
     def _invoke_gemini(
@@ -268,6 +267,9 @@ class ProviderManager:
                 "Proceeding to Ollama."
             )
             return None
+
+        last_classified: Exception | None = None
+        last_original: Exception | None = None
 
         for key_number in available_keys:
 
@@ -297,14 +299,11 @@ class ProviderManager:
 
             except Exception as exc:
                 classified_exception = self._classify_exception(exc)
-
-                self._raise_if_non_recoverable(
-                    classified_exception,
-                    exc,
-                )
+                last_classified = classified_exception
+                last_original = exc
 
                 self._logger.warning(
-                    "Gemini key slot %s failed. Error code: %s. "
+                    "Gemini key slot %s failed. Error code: %s | %s: %s. "
                     "Trying the next available provider key.",
                     key_number,
                     getattr(
@@ -312,12 +311,29 @@ class ProviderManager:
                         "error_code",
                         "UNKNOWN",
                     ),
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
+                )
+
+                self._raise_if_non_recoverable(
+                    classified_exception,
+                    exc,
                 )
 
         self._logger.warning(
-            "All configured Gemini key attempts failed. "
-            "Switching to Ollama."
+            "All configured Gemini key attempts failed (last=%s). "
+            "Switching to Ollama.",
+            getattr(last_classified, "error_code", "UNKNOWN")
+            if last_classified
+            else "NONE",
         )
+
+        if last_original is not None:
+            self._logger.debug(
+                "Last Gemini raw exception before fallback: %s",
+                repr(last_original),
+            )
 
         return None
 
@@ -351,12 +367,15 @@ class ProviderManager:
             classified_exception = self._classify_exception(exc)
 
             self._logger.error(
-                "Ollama invocation failed. Error code: %s",
+                "Ollama invocation failed. Error code: %s | %s: %s",
                 getattr(
                     classified_exception,
                     "error_code",
                     "UNKNOWN",
                 ),
+                type(exc).__name__,
+                exc,
+                exc_info=True,
             )
 
             raise ModelProviderException(
