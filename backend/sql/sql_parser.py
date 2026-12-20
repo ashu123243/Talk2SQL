@@ -15,10 +15,37 @@ from backend.exceptions.custom_exceptions import SQLValidationException
 _FENCE_RE = re.compile(r"```(?:sql|mysql)?\s*([\s\S]*?)```", re.IGNORECASE)
 _LEADING_COMMENT_RE = re.compile(r"^\s*(?:--[^\n]*\n|/\*[\s\S]*?\*/\s*)+")
 _SELECT_START_RE = re.compile(r"^(?:SELECT|WITH)\b", re.IGNORECASE)
+_SQL_FIELD_RE = re.compile(
+    r'["\']?sql["\']?\s*:\s*"((?:\\.|[^"\\])*)"',
+    re.IGNORECASE | re.DOTALL,
+)
+_TRAILING_JSON_TAIL_RE = re.compile(
+    r'",\s*\\?n?\s*"(?:explanation|tables_used|assumptions|confidence)\b[\s\S]*$',
+    re.IGNORECASE,
+)
+
+
+def _decode_json_string_fragment(raw_fragment: str) -> str:
+    """Decode JSON escape sequences inside a captured SQL field."""
+
+    try:
+        decoded = json.loads(f'"{raw_fragment}"')
+        if isinstance(decoded, str):
+            return decoded.strip()
+    except json.JSONDecodeError:
+        pass
+
+    return (
+        raw_fragment.replace('\\"', '"')
+        .replace("\\n", "\n")
+        .replace("\\r", "\r")
+        .replace("\\t", "\t")
+        .strip()
+    )
 
 
 def extract_sql_candidate(raw_sql: str) -> str:
-    """Extract and unwrap a candidate SQL query from raw LLM output."""
+    """Extract and unwrap a candidate SQL query from raw LLM or JSON output."""
 
     text = raw_sql.strip()
     if not text:
@@ -50,8 +77,16 @@ def extract_sql_candidate(raw_sql: str) -> str:
                     candidate = parsed[key].strip()
                     break
 
-    # 3. Trim leading/trailing prose if a SELECT/WITH appears after commentary.
-    candidate = candidate.strip().rstrip(";").strip()
+    # 3. Recover SQL from partial/escaped JSON wrappers containing metadata keys.
+    if '"explanation"' in candidate or '\\"explanation\\"' in candidate:
+        field_match = _SQL_FIELD_RE.search(candidate)
+        if field_match:
+            candidate = _decode_json_string_fragment(field_match.group(1))
+        else:
+            candidate = _TRAILING_JSON_TAIL_RE.sub("", candidate).strip()
+
+    # 4. Trim leading prose/comments and trailing JSON tails or semicolons.
+    candidate = _TRAILING_JSON_TAIL_RE.sub("", candidate).strip().rstrip(";").strip().strip('"').strip()
     head_without_comments = _LEADING_COMMENT_RE.sub("", candidate).lstrip()
     if not _SELECT_START_RE.match(head_without_comments):
         sql_match = re.search(
@@ -60,7 +95,14 @@ def extract_sql_candidate(raw_sql: str) -> str:
             re.IGNORECASE,
         )
         if sql_match:
-            candidate = sql_match.group(0).strip().rstrip(";").strip()
+            candidate = (
+                _TRAILING_JSON_TAIL_RE.sub("", sql_match.group(0))
+                .strip()
+                .rstrip(";")
+                .strip()
+                .strip('"')
+                .strip()
+            )
 
     return candidate
 
