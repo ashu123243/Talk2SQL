@@ -1,5 +1,7 @@
 """SQLGlot-based SQL parsing and AST metadata extraction for Talk2SQL."""
 
+import json
+import re
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -9,6 +11,58 @@ from sqlglot.errors import ParseError
 
 from backend.core.logging_config import get_logger
 from backend.exceptions.custom_exceptions import SQLValidationException
+
+_FENCE_RE = re.compile(r"```(?:sql|mysql)?\s*([\s\S]*?)```", re.IGNORECASE)
+_LEADING_COMMENT_RE = re.compile(r"^\s*(?:--[^\n]*\n|/\*[\s\S]*?\*/\s*)+")
+_SELECT_START_RE = re.compile(r"^(?:SELECT|WITH)\b", re.IGNORECASE)
+
+
+def extract_sql_candidate(raw_sql: str) -> str:
+    """Extract and unwrap a candidate SQL query from raw LLM output."""
+
+    text = raw_sql.strip()
+    if not text:
+        return ""
+
+    # 1. Extract content from SQL/Markdown code fences if present.
+    fence_match = _FENCE_RE.search(text)
+    candidate = fence_match.group(1).strip() if fence_match else text
+
+    # 2. Unwrap JSON list/object payloads (e.g. ["SELECT ..."] or {"sql": "..."}).
+    if candidate.startswith(("[", "{")):
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            parsed = None
+
+        if isinstance(parsed, list) and parsed:
+            first = parsed[0]
+            if isinstance(first, str):
+                candidate = first.strip()
+            elif isinstance(first, dict):
+                for key in ("sql", "query", "statement"):
+                    if isinstance(first.get(key), str) and first[key].strip():
+                        candidate = first[key].strip()
+                        break
+        elif isinstance(parsed, dict):
+            for key in ("sql", "query", "statement"):
+                if isinstance(parsed.get(key), str) and parsed[key].strip():
+                    candidate = parsed[key].strip()
+                    break
+
+    # 3. Trim leading/trailing prose if a SELECT/WITH appears after commentary.
+    candidate = candidate.strip().rstrip(";").strip()
+    head_without_comments = _LEADING_COMMENT_RE.sub("", candidate).lstrip()
+    if not _SELECT_START_RE.match(head_without_comments):
+        sql_match = re.search(
+            r"\b(?:WITH|SELECT)\b[\s\S]*",
+            candidate,
+            re.IGNORECASE,
+        )
+        if sql_match:
+            candidate = sql_match.group(0).strip().rstrip(";").strip()
+
+    return candidate
 
 
 class ParsedTableReference(BaseModel):
@@ -76,7 +130,7 @@ class SQLParser:
 
     @staticmethod
     def _validate_sql_input(sql: str) -> str:
-        """Validate and return a trimmed SQL string."""
+        """Validate, unwrap, and return a read-only SQL candidate string."""
 
         if not isinstance(sql, str) or not sql.strip():
             raise SQLValidationException(
@@ -84,7 +138,21 @@ class SQLParser:
                 error_code="EMPTY_SQL_QUERY",
             )
 
-        return sql.strip()
+        candidate = extract_sql_candidate(sql)
+        if not candidate:
+            raise SQLValidationException(
+                "SQL query must be a non-empty string.",
+                error_code="EMPTY_SQL_QUERY",
+            )
+
+        head_without_comments = _LEADING_COMMENT_RE.sub("", candidate).lstrip()
+        if not _SELECT_START_RE.match(head_without_comments):
+            raise SQLValidationException(
+                "Extracted output is not a read-only SELECT or WITH statement.",
+                error_code="NON_SELECT_SQL_OUTPUT",
+            )
+
+        return candidate
 
     def _resolve_dialect(self, dialect: str | None) -> str:
         """Resolve and validate the SQL dialect to parse against."""
