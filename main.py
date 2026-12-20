@@ -285,6 +285,14 @@ def _build_dataset_settings(dataset_url: str) -> Settings:
     return settings.model_copy(update={"database_url": SecretStr(dataset_url)})
 
 
+def _sanitize_collection_name(dataset_name: str) -> str:
+    """Return a Chroma-safe collection name scoped to a dataset."""
+
+    base = str(getattr(settings, "chroma_collection_name", "talk2sql_schema") or "talk2sql_schema")
+    cleaned = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in dataset_name).strip("_")
+    return f"{base}_{cleaned}" if cleaned else base
+
+
 def _build_db_and_orchestrator(
     provider_manager: ProviderManager | None,
     dataset_url: str | None = None,
@@ -321,10 +329,11 @@ def _build_db_and_orchestrator(
         database_schema = getattr(bundle, "db_schema", None)
         relationship_analysis = getattr(bundle, "relationships", None)
         formatted_schema = getattr(bundle, "formatted_schema", None)
-        logger.info("DatabaseEngine and MetadataManager initialized.")
+        logger.info("DatabaseEngine and MetadataManager initialized for '%s'.", active_dataset)
     except Exception as exc:
         logger.warning(
-            "Database metadata not loaded (%s); running without live DB.",
+            "Database metadata not loaded for '%s' (%s); running without live DB.",
+            active_dataset,
             type(exc).__name__,
         )
         if engine is not None:
@@ -340,7 +349,7 @@ def _build_db_and_orchestrator(
     if database_schema is not None:
         try:
             persist_dir = getattr(settings, "chroma_persist_dir", "data/chroma_schema")
-            collection_name = getattr(settings, "chroma_collection_name", "talk2sql_schema")
+            collection_name = _sanitize_collection_name(active_dataset or "default")
             schema_vector_store = SchemaVectorStore(
                 persist_directory=persist_dir,
                 collection_name=collection_name,
@@ -350,10 +359,11 @@ def _build_db_and_orchestrator(
                 relationship_analysis=relationship_analysis,
                 reset_existing=True,
             )
-            logger.info("SchemaVectorStore indexed.")
+            logger.info("SchemaVectorStore indexed for '%s'.", active_dataset)
         except Exception as exc:
             logger.warning(
-                "SchemaVectorStore unavailable (%s); continuing without vector store.",
+                "SchemaVectorStore unavailable for '%s' (%s); continuing without vector store.",
+                active_dataset,
                 type(exc).__name__,
             )
             schema_vector_store = None
@@ -386,8 +396,13 @@ def _build_db_and_orchestrator(
     }
 
 
-def _apply_dataset_switch(app: FastAPI, dataset_name: str) -> dict[str, Any]:
-    """Dispose existing DB engine, invalidate caches, and activate target dataset."""
+def _apply_dataset_switch(
+    app: FastAPI,
+    dataset_name: str,
+    *,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Activate target dataset using a per-dataset in-memory cache."""
 
     registry: dict[str, dict[str, str]] = getattr(app.state, "dataset_registry", {})
     if dataset_name not in registry:
@@ -396,38 +411,38 @@ def _apply_dataset_switch(app: FastAPI, dataset_name: str) -> dict[str, Any]:
             detail=f"Unknown or disallowed dataset '{dataset_name}'.",
         )
 
+    cache: dict[str, dict[str, Any]] = getattr(app.state, "dataset_cache", {})
     entry = registry[dataset_name]
-    old_engine: DatabaseEngine | None = getattr(app.state, "engine", None)
-    old_inspector: DatabaseInspector | None = getattr(app.state, "inspector", None)
 
-    if old_inspector is not None:
-        try:
-            old_inspector.cache.clear()
-        except Exception:
-            pass
+    if force_refresh and dataset_name in cache:
+        old_entry = cache.pop(dataset_name)
+        old_engine = old_entry.get("engine")
+        if old_engine is not None:
+            try:
+                old_engine.dispose()
+            except Exception:
+                pass
 
-    if old_engine is not None:
-        try:
-            old_engine.dispose()
-        except Exception as exc:
-            logger.warning("Error disposing previous DB engine: %s", type(exc).__name__)
+    cached = cache.get(dataset_name)
+    if cached is None:
+        provider_manager: ProviderManager | None = getattr(app.state, "provider_manager", None)
+        query_history_store: QueryHistoryVectorStore | None = getattr(
+            app.state, "query_history_store", None
+        )
+        cached = _build_db_and_orchestrator(
+            provider_manager=provider_manager,
+            dataset_url=entry.get("url"),
+            query_history_store=query_history_store,
+            active_dataset=dataset_name,
+        )
+        cache[dataset_name] = cached
+        app.state.dataset_cache = cache
 
-    provider_manager: ProviderManager | None = getattr(app.state, "provider_manager", None)
-    query_history_store: QueryHistoryVectorStore | None = getattr(
-        app.state, "query_history_store", None
-    )
-    rebuilt = _build_db_and_orchestrator(
-        provider_manager=provider_manager,
-        dataset_url=entry.get("url"),
-        query_history_store=query_history_store,
-        active_dataset=dataset_name,
-    )
-
-    for key, value in rebuilt.items():
+    for key, value in cached.items():
         setattr(app.state, key, value)
     app.state.active_dataset = dataset_name
 
-    return rebuilt
+    return cached
 
 
 def _build_runtime_services() -> dict[str, Any]:
@@ -471,12 +486,17 @@ def _build_runtime_services() -> dict[str, Any]:
         active_dataset=active_dataset,
     )
 
+    dataset_cache: dict[str, dict[str, Any]] = {}
+    if active_dataset:
+        dataset_cache[active_dataset] = dict(db_services)
+
     return {
         "environment": environment,
         "default_dialect": default_dialect,
         "provider_manager": provider_manager,
         "query_history_store": query_history_store,
         "dataset_registry": dataset_registry,
+        "dataset_cache": dataset_cache,
         "active_dataset": active_dataset,
         **db_services,
     }
@@ -510,6 +530,7 @@ async def lifespan(app: FastAPI):
     app.state.provider_manager = None
     app.state.query_history_store = None
     app.state.dataset_registry = dataset_registry
+    app.state.dataset_cache = {}
     app.state.active_dataset = next(iter(dataset_registry.keys()), None)
     app.state.engine = None
     app.state.inspector = None
@@ -537,8 +558,18 @@ async def lifespan(app: FastAPI):
     finally:
         warmup_task.cancel()
         logger.info("Shutting down Talk2SQL FastAPI application.")
+        cache: dict[str, dict[str, Any]] = getattr(app.state, "dataset_cache", {})
+        disposed_ids: set[int] = set()
+        for entry in cache.values():
+            eng = entry.get("engine")
+            if eng is not None and id(eng) not in disposed_ids:
+                disposed_ids.add(id(eng))
+                try:
+                    eng.dispose()
+                except Exception as exc:
+                    logger.warning("Error disposing cached DB engine: %s", type(exc).__name__)
         engine = getattr(app.state, "engine", None)
-        if engine is not None:
+        if engine is not None and id(engine) not in disposed_ids:
             try:
                 engine.dispose()
             except Exception as exc:
@@ -642,17 +673,22 @@ def create_app() -> FastAPI:
         payload: DatasetSwitchRequest,
         request: Request,
     ) -> DatasetSwitchResponse:
-        """Switch active dataset at runtime and invalidate cached schema/metadata."""
+        """Switch active dataset at runtime using cached metadata when available."""
 
         target = payload.dataset.strip()
-        with _DATASET_LOCK:
-            _apply_dataset_switch(request.app, target)
-            engine = getattr(request.app.state, "engine", None)
-            tables = _extract_table_names(request.app)
+
+        def _do_switch() -> tuple[bool, list[str]]:
+            with _DATASET_LOCK:
+                _apply_dataset_switch(request.app, target)
+                engine = getattr(request.app.state, "engine", None)
+                tables = _extract_table_names(request.app)
+                return engine is not None, tables
+
+        db_ready, tables = await asyncio.to_thread(_do_switch)
 
         return DatasetSwitchResponse(
             active_dataset=target,
-            database_ready=engine is not None,
+            database_ready=db_ready,
             table_count=len(tables),
             tables=tables,
         )
@@ -666,34 +702,41 @@ def create_app() -> FastAPI:
     ) -> SchemaOverviewResponse:
         """Return loaded database table names, schema summary, or semantic search context."""
 
-        with _DATASET_LOCK:
-            if dataset and dataset.strip():
-                clean_ds = dataset.strip()
-                if clean_ds != getattr(request.app.state, "active_dataset", None):
-                    _apply_dataset_switch(request.app, clean_ds)
+        def _load_schema_state() -> tuple[bool, list[str], str | None, SchemaVectorStore | None]:
+            with _DATASET_LOCK:
+                if dataset and dataset.strip():
+                    clean_ds = dataset.strip()
+                    if clean_ds != getattr(request.app.state, "active_dataset", None):
+                        _apply_dataset_switch(request.app, clean_ds)
 
-            engine = getattr(request.app.state, "engine", None)
-            formatted = getattr(request.app.state, "formatted_schema", None)
-            vector_store: SchemaVectorStore | None = getattr(
-                request.app.state, "schema_vector_store", None
-            )
-            table_names = _extract_table_names(request.app)
+                engine = getattr(request.app.state, "engine", None)
+                formatted = getattr(request.app.state, "formatted_schema", None)
+                vector_store: SchemaVectorStore | None = getattr(
+                    request.app.state, "schema_vector_store", None
+                )
+                table_names = _extract_table_names(request.app)
+                return engine is not None, table_names, formatted, vector_store
+
+        db_ready, table_names, formatted, vector_store = await asyncio.to_thread(
+            _load_schema_state
+        )
 
         if query and query.strip() and vector_store is not None:
-            retrieval = vector_store.retrieve_relevant_schema(
+            retrieval = await asyncio.to_thread(
+                vector_store.retrieve_relevant_schema,
                 query=query.strip(),
                 top_k=top_k,
             )
             matched_tables = retrieval.relevant_tables or table_names
             return SchemaOverviewResponse(
-                database_ready=engine is not None,
+                database_ready=db_ready,
                 table_count=len(matched_tables),
                 tables=matched_tables,
                 formatted_schema=retrieval.formatted_context,
             )
 
         return SchemaOverviewResponse(
-            database_ready=engine is not None,
+            database_ready=db_ready,
             table_count=len(table_names),
             tables=table_names,
             formatted_schema=formatted,
@@ -714,7 +757,11 @@ def create_app() -> FastAPI:
         history_store: QueryHistoryVectorStore | None = getattr(
             request.app.state, "query_history_store", None
         )
-        items = history_store.list_queries(target_dataset) if history_store else []
+        items = (
+            await asyncio.to_thread(history_store.list_queries, target_dataset)
+            if history_store
+            else []
+        )
         return QueryHistoryResponse(
             dataset=target_dataset,
             thread_name=target_dataset,
@@ -735,7 +782,9 @@ def create_app() -> FastAPI:
         )
         if all:
             deleted = (
-                history_store.delete_history(delete_all=True) if history_store else 0
+                await asyncio.to_thread(history_store.delete_history, delete_all=True)
+                if history_store
+                else 0
             )
             return DeleteHistoryResponse(
                 deleted_count=deleted,
@@ -749,7 +798,7 @@ def create_app() -> FastAPI:
             or "default"
         ).strip()
         deleted = (
-            history_store.delete_history(dataset=target_dataset)
+            await asyncio.to_thread(history_store.delete_history, dataset=target_dataset)
             if history_store
             else 0
         )
@@ -765,23 +814,29 @@ def create_app() -> FastAPI:
 
         request_id = str(uuid4())
 
-        with _DATASET_LOCK:
-            target_dataset = (
-                payload.dataset
-                or getattr(request.app.state, "active_dataset", None)
-                or "default"
-            ).strip()
-            if payload.dataset and payload.dataset.strip():
-                clean_ds = payload.dataset.strip()
-                if clean_ds != getattr(request.app.state, "active_dataset", None):
-                    _apply_dataset_switch(request.app, clean_ds)
+        def _prepare_query() -> tuple[str, Talk2SQLGraphOrchestrator | None, QueryHistoryVectorStore | None]:
+            with _DATASET_LOCK:
+                target_dataset = (
+                    payload.dataset
+                    or getattr(request.app.state, "active_dataset", None)
+                    or "default"
+                ).strip()
+                if payload.dataset and payload.dataset.strip():
+                    clean_ds = payload.dataset.strip()
+                    if clean_ds != getattr(request.app.state, "active_dataset", None):
+                        _apply_dataset_switch(request.app, clean_ds)
 
-            orchestrator: Talk2SQLGraphOrchestrator | None = getattr(
-                request.app.state, "orchestrator", None
-            )
-            history_store: QueryHistoryVectorStore | None = getattr(
-                request.app.state, "query_history_store", None
-            )
+                orchestrator: Talk2SQLGraphOrchestrator | None = getattr(
+                    request.app.state, "orchestrator", None
+                )
+                history_store: QueryHistoryVectorStore | None = getattr(
+                    request.app.state, "query_history_store", None
+                )
+                return target_dataset, orchestrator, history_store
+
+        target_dataset, orchestrator, history_store = await asyncio.to_thread(
+            _prepare_query
+        )
 
         if orchestrator is None:
             return JSONResponse(
@@ -803,7 +858,8 @@ def create_app() -> FastAPI:
         if payload.sample_rows is not None:
             initial_state["query_result"] = payload.sample_rows
 
-        final_state = orchestrator.invoke(
+        final_state = await asyncio.to_thread(
+            orchestrator.invoke,
             user_question=payload.question,
             initial_state=initial_state,
         )
@@ -820,7 +876,8 @@ def create_app() -> FastAPI:
 
         if history_store is not None:
             try:
-                history_store.record_query(
+                await asyncio.to_thread(
+                    history_store.record_query,
                     dataset=target_dataset,
                     question=payload.question,
                     sql=val_sql or gen_sql,
