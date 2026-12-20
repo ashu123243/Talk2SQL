@@ -7,7 +7,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 import sqlglot
 from sqlglot import expressions as exp
-from sqlglot.errors import ParseError
+from sqlglot.errors import ParseError, TokenError
 
 from backend.core.logging_config import get_logger
 from backend.exceptions.custom_exceptions import SQLValidationException
@@ -177,20 +177,27 @@ class SQLParser:
 
         try:
             raw_expressions = sqlglot.parse(clean_sql, read=dialect)
-        except ParseError as exc:
+        except (ParseError, TokenError) as exc:
+            preview = " ".join(clean_sql.split())[:240]
             self._logger.warning(
-                "SQL syntax parse error for dialect '%s'.",
+                "SQL %s for dialect '%s': %s | preview=%r",
+                type(exc).__name__,
                 dialect,
+                exc,
+                preview,
             )
             raise SQLValidationException(
-                "Failed to parse SQL query due to a syntax error.",
+                f"Failed to parse SQL query ({type(exc).__name__}).",
                 error_details=exc,
                 error_code="SQL_PARSE_ERROR",
             ) from exc
         except Exception as exc:
+            preview = " ".join(clean_sql.split())[:240]
             self._logger.error(
-                "Unexpected SQL parser failure: %s",
+                "Unexpected SQL parser failure: %s (%s) | preview=%r",
                 type(exc).__name__,
+                exc,
+                preview,
             )
             raise SQLValidationException(
                 "Unable to parse SQL query.",
