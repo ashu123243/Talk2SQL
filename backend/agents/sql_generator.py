@@ -44,7 +44,7 @@ class SQLGenerator:
     """Generate read-only SQL queries from natural language and database schema context."""
 
     _CODE_FENCE_PATTERN = re.compile(
-        r"^\s*```(?:sql)?\s*\n?(.*?)\n?\s*```\s*$",
+        r"^\s*```(?:sql|json|mysql)?\s*\n?(.*?)\n?\s*```\s*$",
         flags=re.IGNORECASE | re.DOTALL,
     )
 
@@ -79,8 +79,10 @@ class SQLGenerator:
         clean_dialect = default_dialect.strip().lower()
         self.provider_manager = provider_manager
         self.default_dialect = clean_dialect
-        self.parser = parser if parser is not None else SQLParser(
-            default_dialect=clean_dialect
+        self.parser = (
+            parser
+            if parser is not None
+            else SQLParser(default_dialect=clean_dialect)
         )
 
         self._logger.info(
@@ -124,6 +126,8 @@ class SQLGenerator:
             parsed = json.loads(cleaned)
             if isinstance(parsed, dict):
                 return parsed
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                return parsed[0]
         except json.JSONDecodeError:
             pass
 
@@ -224,6 +228,10 @@ class SQLGenerator:
             "- NEVER use INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, TRUNCATE, GRANT, REVOKE, or INTO OUTFILE/DUMPFILE.",
             "- Use ONLY table and column names present in the schema below.",
             "- Prefer explicit column names over SELECT *.",
+            "- Wrap identifiers containing hyphens or spaces in backticks (e.g., `players-data`).",
+            "- For human, player, team, city, or product name filters, DO NOT assume exact full-name equality when the database may store abbreviations (e.g., 'V Kohli' instead of 'Virat Kohli'). Use LIKE with wildcards such as `LOWER(col) LIKE LOWER('v%kohli%')` or `LOWER(col) LIKE LOWER('%kohli%')` when matching a full name.",
+            "- Wrap numeric aggregations like SUM(...) in COALESCE(SUM(...), 0) so empty matches return 0 instead of NULL.",
+            "- Inside the JSON `sql` string, use standard SQL single quotes without double-escaping them.",
             "- Return valid JSON with keys: sql, explanation, tables_used, assumptions, confidence.",
             "",
             "Database Schema:",
@@ -281,6 +289,22 @@ class SQLGenerator:
         return "\n".join(sections)
 
     @staticmethod
+    def _coerce_content_to_text(content: Any) -> str:
+        """Flatten LangChain string or list-of-blocks content into plain text."""
+
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+            return "".join(parts)
+        return str(content or "")
+
+    @staticmethod
     def _extract_provider_metadata(
         response: Any,
     ) -> tuple[str | None, str | None, str]:
@@ -289,17 +313,20 @@ class SQLGenerator:
         if isinstance(response, str):
             return None, None, response
 
+        response_meta = getattr(response, "response_metadata", None)
         provider_name = (
             getattr(response, "provider", None)
             or getattr(response, "provider_name", None)
             or (response.get("provider") if isinstance(response, dict) else None)
+            or (response_meta.get("provider") if isinstance(response_meta, dict) else None)
         )
         model_name = (
             getattr(response, "model", None)
             or getattr(response, "model_name", None)
             or (response.get("model") if isinstance(response, dict) else None)
+            or (response_meta.get("model_name") if isinstance(response_meta, dict) else None)
         )
-        raw_text = (
+        raw_content = (
             getattr(response, "content", None)
             if hasattr(response, "content")
             else getattr(response, "text", None)
@@ -311,6 +338,8 @@ class SQLGenerator:
             )
         )
 
+        raw_text = SQLGenerator._coerce_content_to_text(raw_content)
+
         clean_provider = (
             str(provider_name).strip()
             if isinstance(provider_name, str) and provider_name.strip()
@@ -321,7 +350,7 @@ class SQLGenerator:
             if isinstance(model_name, str) and model_name.strip()
             else None
         )
-        return clean_provider, clean_model, str(raw_text or "")
+        return clean_provider, clean_model, raw_text
 
     def generate_sql(
         self,
