@@ -58,30 +58,68 @@ LangGraph Pipeline
 
 ```text
 Talk2SQL/
+├── amazon_store.sql
+├── flight.sql
+├── ipl.sql
+├── main.py
+├── README.md
+├── requirements.txt
 ├── backend/
+│   ├── __init__.py
+│   ├── config.py
 │   ├── agents/
-│   │   ├── query_planner.py      # Intent and table planning
-│   │   └── sql_generator.py      # LLM-backed SQL generation & retry refinement
+│   │   ├── __init__.py
+│   │   ├── query_planner.py
+│   │   ├── result_analyzer.py
+│   │   ├── sql_explainer.py
+│   │   ├── sql_generator.py
+│   │   └── visualization_agent.py
+│   ├── api/
+│   │   └── __init__.py
 │   ├── core/
-│   │   └── logging_config.py     # Structured logging
+│   │   ├── __init__.py
+│   │   └── logging_config.py
 │   ├── database/
-│   │   ├── engine.py             # SQLAlchemy database engine
+│   │   ├── __init__.py
+│   │   ├── database_inspector.py
+│   │   ├── engine.py
+│   │   ├── metadata_manager.py
 │   │   ├── relationship_analyzer.py
+│   │   ├── schema_cache.py
 │   │   └── schema_extractor.py
 │   ├── exceptions/
+│   │   ├── __init__.py
 │   │   └── custom_exceptions.py
 │   ├── graphs/
-│   │   └── main_graph.py         # LangGraph workflow definition
+│   │   ├── __init__.py
+│   │   └── main_graph.py
 │   ├── llm/
-│   │   ├── gemini.py             # Gemini chat model factory
-│   │   ├── ollama.py             # Ollama fallback client
-│   │   └── provider_manager.py   # Multi-key rotation & error fallback
-│   └── sql/
-│       ├── sql_parser.py         # SQLGlot parser & JSON/escape normalizer
-│       ├── sql_security.py       # Read-only security enforcement
-│       ├── sql_validator.py      # Schema, column, alias & join validation
-│       └── sql_executor.py       # Bounded SQL execution & serialization
-└── frontend/                     # Vite / React UI
+│   │   ├── __init__.py
+│   │   ├── base.py
+│   │   ├── gemini_provider.py
+│   │   ├── ollama_provider.py
+│   │   └── provider_manager.py
+│   ├── sql/
+│   │   ├── __init__.py
+│   │   ├── sql_executor.py
+│   │   ├── sql_parser.py
+│   │   ├── sql_security.py
+│   │   └── sql_validator.py
+│   ├── state/
+│   │   ├── __init__.py
+│   │   └── graph_state.py
+│   ├── tools/
+│   │   └── __init__.py
+│   └── vectorstore/
+│       ├── __init__.py
+│       ├── query_history_store.py
+│       └── schema_vector_store.py
+├── data/
+│   ├── chroma_query_history/
+│   ├── chroma_schema/
+│   └── query_history/
+├── frontend/
+└── logs/
 ```
 
 ---
